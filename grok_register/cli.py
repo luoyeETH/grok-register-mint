@@ -68,98 +68,69 @@ _orig_create_browser_options = reg.create_browser_options
 
 
 
-def _patched_create_browser_options():
-
-    # Prefer original factory (proxy + CHROMIUM_SLIM_FLAGS + extension)
-
+def _patched_create_browser_options(*args, **kwargs):
+    """Forward kwargs (unique_profile / browser_proxy) then pin Linux Chromium path."""
+    # Prefer original factory (slim flags + extension + optional proxy endpoint)
     try:
-
-        opts = _orig_create_browser_options()
-
+        opts = _orig_create_browser_options(*args, **kwargs)
+    except TypeError:
+        # Older signature without kwargs
+        try:
+            opts = _orig_create_browser_options()
+        except Exception:
+            opts = None
     except Exception:
+        opts = None
 
+    if opts is None:
         from DrissionPage import ChromiumOptions
 
-
-
         opts = ChromiumOptions()
-
         opts.auto_port()
-
         opts.set_timeouts(base=1)
-
         for flag in getattr(reg, "CHROMIUM_SLIM_FLAGS", ()) or ():
-
             try:
-
                 opts.set_argument(flag)
-
             except Exception:
+                pass
+        browser_proxy = kwargs.get("browser_proxy") or ""
+        if browser_proxy:
+            try:
+                from grok_register.cpa_xai.proxyutil import apply_browser_proxy_option
 
+                apply_browser_proxy_option(opts, browser_proxy)
+            except Exception:
                 pass
 
-
-
     try:
-
         opts.auto_port()
-
     except Exception:
-
         pass
-
     try:
-
         opts.set_timeouts(base=1)
-
     except Exception:
-
         pass
-
-
 
     for cand in (
-
         "/usr/bin/chromium",
-
         "/usr/bin/chromium-browser",
-
         "/usr/bin/google-chrome",
-
         "/usr/bin/google-chrome-stable",
-
     ):
-
         if os.path.isfile(cand):
-
             try:
-
                 opts.set_browser_path(cand)
-
             except Exception:
-
                 pass
-
             break
 
-
-
     ext_path = str(TURNSTILE_DIR)
-
     if os.path.isdir(ext_path):
-
         try:
-
             opts.add_extension(ext_path)
-
         except Exception:
-
             pass
-
     return opts
-
-
-
 
 
 reg.create_browser_options = _patched_create_browser_options

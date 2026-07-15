@@ -287,8 +287,12 @@ EXTENSION_PATH = os.path.abspath(
 DUCKMAIL_API_BASE = "https://api.duckmail.sbs"
 
 
+def get_configured_proxy():
+    return str(config.get("proxy", "") or "").strip()
+
+
 def get_proxies():
-    proxy = config.get("proxy", "")
+    proxy = get_configured_proxy()
     if proxy:
         return {"http": proxy, "https": proxy}
     return {}
@@ -888,12 +892,68 @@ CHROMIUM_SLIM_FLAGS = (
 )
 
 
-def create_browser_options(*, unique_profile: bool = False, profile_tag: str = "reg"):
+def prepare_browser_proxy(use_proxy=True, log_callback=None):
+    """Resolve config proxy for Chromium; start local auth bridge when needed.
+
+    Returns ``(chromium_proxy, bridge_or_None)``. Caller must stop the bridge
+    when the browser is closed.
+    """
+    from grok_register.cpa_xai.proxyutil import (
+        has_proxy_auth,
+        prepare_chromium_proxy,
+        proxy_log_label,
+        strip_proxy_auth,
+    )
+    from urllib.parse import urlsplit
+
+    proxy = get_configured_proxy()
+    if not use_proxy or not proxy:
+        return "", None
+    raw = proxy if "://" in proxy else f"http://{proxy}"
+    try:
+        scheme = (urlsplit(raw).scheme or "http").lower()
+    except Exception:
+        scheme = "http"
+    # Auth bridge only supports http/https upstream. For socks+auth, strip and warn.
+    if has_proxy_auth(proxy) and scheme not in ("http", "https"):
+        stripped = strip_proxy_auth(proxy)
+        if log_callback:
+            log_callback(
+                "[!] Chromium 暂不直接支持该认证代理协议，已使用去认证代理地址，失败将回退直连"
+            )
+        return stripped, None
+
+    def _logger(message: str) -> None:
+        if not log_callback:
+            return
+        if "started authenticated proxy bridge" in message:
+            log_callback(
+                "[*] 已为 Chromium 启动本地认证代理桥: %s"
+                % message.split(": ", 1)[-1]
+            )
+        else:
+            log_callback(message)
+
+    chrome_proxy, bridge = prepare_chromium_proxy(proxy, log=_logger)
+    if log_callback and chrome_proxy and bridge is None:
+        log_callback(f"[*] 浏览器代理: {proxy_log_label(proxy)}")
+    return chrome_proxy, bridge
+
+
+def create_browser_options(
+    *,
+    unique_profile: bool = False,
+    profile_tag: str = "reg",
+    browser_proxy: str = "",
+):
     """Build ChromiumOptions for register / CPA mint.
 
     unique_profile=True: use an isolated temp user-data-dir (recommended for CPA
     mint after the register browser has just been closed).
+    browser_proxy: already-prepared Chromium proxy endpoint (no user:pass).
     """
+    from grok_register.cpa_xai.proxyutil import apply_browser_proxy_option
+
     options = ChromiumOptions()
     options.set_timeouts(base=2)
     for flag in CHROMIUM_SLIM_FLAGS:
@@ -922,6 +982,7 @@ def create_browser_options(*, unique_profile: bool = False, profile_tag: str = "
             options.set_argument(f"--user-data-dir={profile_dir}")
         except Exception:
             pass
+    apply_browser_proxy_option(options, browser_proxy)
     # auto_port MUST be last: set_user_data_path can clear address/port state.
     try:
         options.auto_port()
@@ -964,15 +1025,23 @@ def _to_std_request_kwargs(kwargs):
     return std_kwargs
 
 
+def _should_retry_http_without_proxy(exc) -> bool:
+    from grok_register.cpa_xai.proxyutil import is_proxy_connection_error
+
+    err = str(exc)
+    if "127.0.0.1 port 7890" in err or "Could not connect to server" in err:
+        return True
+    return is_proxy_connection_error(exc, get_configured_proxy())
+
+
 def http_get(url, **kwargs):
     try:
         return curl_requests.get(url, **_build_request_kwargs(**kwargs))
     except Exception as exc:
-        err = str(exc)
         if _is_tls_backend_error(exc):
             return std_requests.get(url, **_to_std_request_kwargs(kwargs))
         # 代理不可用时自动回退为直连，避免整个流程直接失败
-        if "127.0.0.1 port 7890" in err or "Could not connect to server" in err:
+        if _should_retry_http_without_proxy(exc):
             retry_kwargs = dict(kwargs)
             retry_kwargs["proxies"] = {}
             try:
@@ -988,10 +1057,9 @@ def http_post(url, **kwargs):
     try:
         return curl_requests.post(url, **_build_request_kwargs(**kwargs))
     except Exception as exc:
-        err = str(exc)
         if _is_tls_backend_error(exc):
             return std_requests.post(url, **_to_std_request_kwargs(kwargs))
-        if "127.0.0.1 port 7890" in err or "Could not connect to server" in err:
+        if _should_retry_http_without_proxy(exc):
             retry_kwargs = dict(kwargs)
             retry_kwargs["proxies"] = {}
             try:
@@ -3253,6 +3321,34 @@ def _tls_set_page(value):
     return value
 
 
+def _tls_get_proxy_bridge():
+    return getattr(_tls, "proxy_bridge", None)
+
+
+def _tls_set_proxy_bridge(value):
+    _tls.proxy_bridge = value
+    return value
+
+
+def _tls_get_browser_started_with_proxy():
+    return bool(getattr(_tls, "browser_started_with_proxy", False))
+
+
+def _tls_set_browser_started_with_proxy(value: bool):
+    _tls.browser_started_with_proxy = bool(value)
+    return _tls.browser_started_with_proxy
+
+
+def _stop_browser_proxy_bridge():
+    bridge = _tls_get_proxy_bridge()
+    if bridge is not None:
+        try:
+            bridge.stop()
+        except Exception:
+            pass
+    _tls_set_proxy_bridge(None)
+
+
 def _bind_thread_browser_globals():
     """Load thread-local browser/page into module globals (legacy single-thread paths)."""
     global browser, page
@@ -3374,7 +3470,7 @@ def tk_option_menu(parent, variable, values, width=12):
     return menu
 
 
-def start_browser(log_callback=None):
+def start_browser(log_callback=None, use_proxy=True):
     global browser, page
     # Never leave a previous thread-local Chromium alive when opening a new one.
     try:
@@ -3387,25 +3483,49 @@ def start_browser(log_callback=None):
         except Exception:
             pass
     last_exc = None
+    proxy_enabled = bool(use_proxy and get_configured_proxy())
     for attempt in range(1, 5):
+        bridge = None
         try:
+            browser_proxy, bridge = prepare_browser_proxy(
+                use_proxy=use_proxy, log_callback=log_callback
+            )
             try:
-                opts = create_browser_options(unique_profile=True, profile_tag="reg")
+                opts = create_browser_options(
+                    unique_profile=True,
+                    profile_tag="reg",
+                    browser_proxy=browser_proxy or "",
+                )
             except TypeError:
                 opts = create_browser_options()
+                if browser_proxy:
+                    from grok_register.cpa_xai.proxyutil import apply_browser_proxy_option
+
+                    apply_browser_proxy_option(opts, browser_proxy)
             browser = Chromium(opts)
             tabs = browser.get_tabs()
             page = tabs[-1] if tabs else browser.new_tab()
+            _tls_set_proxy_bridge(bridge)
+            _tls_set_browser_started_with_proxy(bool(browser_proxy))
             _sync_thread_browser_globals()
             if log_callback and getattr(browser, "user_data_path", None):
                 log_callback(f"[Debug] 当前浏览器资料目录: {browser.user_data_path}")
+            if log_callback and get_configured_proxy():
+                mode = "代理" if browser_proxy else "直连"
+                log_callback(f"[*] 浏览器网络模式: {mode}")
             if log_callback and attempt > 1:
                 log_callback(f"[*] 浏览器第 {attempt} 次启动成功")
             return browser, page
         except Exception as exc:
             last_exc = exc
+            if bridge is not None:
+                try:
+                    bridge.stop()
+                except Exception:
+                    pass
             if log_callback:
-                log_callback(f"[Debug] 浏览器启动失败(第{attempt}/4次): {exc}")
+                mode = "代理" if proxy_enabled else "直连"
+                log_callback(f"[Debug] 浏览器{mode}启动失败(第{attempt}/4次): {exc}")
             try:
                 if browser is not None:
                     browser.quit(del_data=True)
@@ -3413,6 +3533,8 @@ def start_browser(log_callback=None):
                 pass
             browser = None
             page = None
+            _tls_set_proxy_bridge(None)
+            _tls_set_browser_started_with_proxy(False)
             _sync_thread_browser_globals()
             time.sleep(min(1.5 * attempt, 4))
     raise Exception(f"浏览器启动失败，已重试4次: {last_exc}")
@@ -3435,14 +3557,16 @@ def stop_browser():
             except Exception:
                 pass
         _unregister_thread_browser(browser)
+    _stop_browser_proxy_bridge()
+    _tls_set_browser_started_with_proxy(False)
     browser = None
     page = None
     _sync_thread_browser_globals()
 
 
-def restart_browser(log_callback=None):
+def restart_browser(log_callback=None, use_proxy=True):
     stop_browser()
-    return start_browser(log_callback=log_callback)
+    return start_browser(log_callback=log_callback, use_proxy=use_proxy)
 
 
 def prepare_browser_for_next_account(log_callback=None):
@@ -3789,40 +3913,71 @@ return candidates[0].text || true;
 
 def open_signup_page(log_callback=None, cancel_callback=None):
     # thread-local page/browser (multi-thread safe)
+    from grok_register.cpa_xai.proxyutil import page_has_proxy_error
+
     page = _tls_get_page()
     _tls_set_page(page)
     browser = _tls_get_browser()
     _tls_set_browser(browser)
     if page is None or browser is None:
-        start_browser()
+        start_browser(log_callback=log_callback)
         page = _tls_get_page()
         _tls_set_page(page)
         browser = _tls_get_browser()
         _tls_set_browser(browser)
     raise_if_cancelled(cancel_callback)
     if browser is None:
-        start_browser()
+        start_browser(log_callback=log_callback)
+        page = _tls_get_page()
+        browser = _tls_get_browser()
         if log_callback:
             log_callback("[*] 浏览器已启动")
-    try:
-        page = browser.get_tab(0)
-        _tls_set_page(page)
-        page.get(SIGNUP_URL)
-    except Exception as e:
-        if log_callback:
-            log_callback(f"[Debug] 打开URL异常: {e}")
+
+    def _open_with_current_browser():
+        nonlocal page, browser
+        browser = _tls_get_browser() or browser
         try:
-            page = browser.new_tab(SIGNUP_URL)
+            page = browser.get_tab(0)
             _tls_set_page(page)
-        except Exception as e2:
+            page.get(SIGNUP_URL)
+        except Exception as e:
             if log_callback:
-                log_callback(f"[Debug] 创建新标签页异常: {e2}")
-            restart_browser()
+                log_callback(f"[Debug] 打开URL异常: {e}")
             page = browser.new_tab(SIGNUP_URL)
             _tls_set_page(page)
-    page.wait.doc_loaded()
+        page.wait.doc_loaded()
+        return page
+
+    try:
+        _open_with_current_browser()
+    except Exception as e:
+        if _tls_get_browser_started_with_proxy() and get_configured_proxy():
+            if log_callback:
+                log_callback(f"[!] 浏览器代理访问注册页失败，自动回退直连: {e}")
+            restart_browser(log_callback=log_callback, use_proxy=False)
+            page = _tls_get_page()
+            browser = _tls_get_browser()
+            _open_with_current_browser()
+        else:
+            raise
+
+    page = _tls_get_page() or page
+    if (
+        _tls_get_browser_started_with_proxy()
+        and get_configured_proxy()
+        and page is not None
+        and page_has_proxy_error(page)
+    ):
+        if log_callback:
+            log_callback("[!] 浏览器页面显示代理错误，自动回退直连")
+        restart_browser(log_callback=log_callback, use_proxy=False)
+        page = _tls_get_page()
+        browser = _tls_get_browser()
+        _open_with_current_browser()
+        page = _tls_get_page() or page
+
     sleep_with_cancel(2, cancel_callback)
-    if log_callback:
+    if log_callback and page is not None:
         log_callback(f"[*] 当前URL: {page.url}")
     click_email_signup_button(
         log_callback=log_callback, cancel_callback=cancel_callback

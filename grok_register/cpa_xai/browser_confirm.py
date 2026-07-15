@@ -181,25 +181,32 @@ def create_standalone_page(
             "DrissionPage not installed; run inside grok_reg uv env or pip install DrissionPage"
         ) from e
 
-    from .proxyutil import proxy_for_chromium, proxy_log_label, resolve_proxy
+    from .proxyutil import (
+        apply_browser_proxy_option,
+        prepare_chromium_proxy,
+        proxy_log_label,
+        resolve_proxy,
+    )
 
     proxy = resolve_proxy(proxy)
-    chrome_proxy = proxy_for_chromium(proxy)
     last_err: BaseException | None = None
 
     for attempt in range(1, 5):
+        proxy_bridge = None
         opts = _build_mint_browser_options(headless=headless, log=log)
-        if chrome_proxy:
-            try:
-                opts.set_argument(f"--proxy-server={chrome_proxy}")
-            except Exception:
-                pass
-            log(f"browser proxy={proxy_log_label(proxy)} (chromium {chrome_proxy})")
-        else:
-            log("browser proxy=(none)")
-
         try:
+            chrome_proxy, proxy_bridge = prepare_chromium_proxy(proxy, log=log)
+            if chrome_proxy:
+                apply_browser_proxy_option(opts, chrome_proxy)
+                log(
+                    f"browser proxy={proxy_log_label(proxy)} (chromium {chrome_proxy})"
+                )
+            else:
+                log("browser proxy=(none)")
+
             browser = Chromium(opts)
+            if proxy_bridge is not None:
+                setattr(browser, "_cpa_proxy_bridge", proxy_bridge)
             page = browser.latest_tab
             if page is None:
                 try:
@@ -212,16 +219,34 @@ def create_standalone_page(
             return browser, page
         except Exception as e:  # noqa: BLE001
             last_err = e
+            if proxy_bridge is not None:
+                try:
+                    proxy_bridge.stop()
+                except Exception:
+                    pass
             log(f"standalone chromium start failed attempt {attempt}/4: {e}")
             _sleep(min(1.2 * attempt, 4.0))
 
     raise BrowserConfirmError(f"standalone chromium start failed after retries: {last_err}")
 
+
 def close_standalone(browser: Any) -> None:
+    if browser is None:
+        return
+    bridge = getattr(browser, "_cpa_proxy_bridge", None)
     try:
         browser.quit()
     except Exception:
         pass
+    if bridge is not None:
+        try:
+            bridge.stop()
+        except Exception:
+            pass
+        try:
+            setattr(browser, "_cpa_proxy_bridge", None)
+        except Exception:
+            pass
 
 
 # ── mint browser reuse (per-thread) ──
