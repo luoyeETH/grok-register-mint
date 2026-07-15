@@ -44,3 +44,16 @@ _tmp_*.py
 # Claude / IDE local state (may contain machine paths or session data)
 .claude/
 *.local.json
+# Proxy dumps / purchased account lists / mailbox exports
+all_proxies.txt
+proxies_*.txt
+*outlook*accounts*.txt
+*.state.json
+SCUF*.txt
+*_hotmail*.txt
+*_outlook*.txt
+clash_profiles/
+*.session.json
+# Clash local dumps accidentally copied into repo
+**/LregDmit*.yaml
+**/LocalDmit*.yaml

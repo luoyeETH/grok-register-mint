@@ -1,0 +1,9 @@
+# Outlook / Hotmail account import for email_provider=outlook
+# One account per line:
+#   email----password----client_id----refresh_token
+#
+# Copy to ./output/outlook_accounts.txt (or the path in config.outlook_accounts_file).
+# Lines starting with # are ignored.
+#
+# your@hotmail.com----your-password----xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx----M.C123_BAY....refresh_token....
+

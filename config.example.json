@@ -57,5 +57,10 @@
     "cpa_cloud_api_base": "",
     "cpa_cloud_management_key": "",
     "cpa_cloud_upload_timeout": 30,
-    "cpa_cloud_upload_retries": 3
+    "cpa_cloud_upload_retries": 3,
+    "outlook_accounts_file": "./output/outlook_accounts.txt",
+    "outlook_state_file": "./output/outlook_accounts.state.json",
+    "outlook_max_aliases_per_account": 5,
+    "outlook_code_initial_delay_sec": 8,
+    "email_local_part_mode": "random"
 }

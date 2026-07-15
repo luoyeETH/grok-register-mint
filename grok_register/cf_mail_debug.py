@@ -44,6 +44,24 @@ def generate_username(length: int = 10) -> str:
     return "".join(secrets.choice(chars) for _ in range(length))
 
 
+EMAIL_LOCAL_PART_MODES = ("gmail_prefix", "gmail_suffix")
+
+
+def generate_email_local_part(random_len: int = 10, mode: str = "random") -> str:
+    """A/B local-part: gmail{random} or {random}gmail (mode=random picks one)."""
+    raw = (mode or "random").strip().lower()
+    if raw in ("gmail_prefix", "prefix"):
+        chosen = "gmail_prefix"
+    elif raw in ("gmail", "gmail_suffix", "suffix"):
+        chosen = "gmail_suffix"
+    else:
+        chosen = secrets.choice(EMAIL_LOCAL_PART_MODES)
+    base = generate_username(max(1, int(random_len or 10)))
+    if chosen == "gmail_prefix":
+        return f"gmail{base}"
+    return f"{base}gmail"
+
+
 def normalize_path(path: str, default_path: str) -> str:
     """标准化 API 路径，避免漏写开头斜杠。"""
     raw = (path or default_path).strip() or default_path
@@ -79,8 +97,8 @@ def create_address(
     is_admin_create = path.rstrip("/").lower() == "/admin/new_address"
     if is_admin_create:
         payload: Dict[str, Any] = {
-            "name": name.strip() if name.strip() else generate_username(),
-            "enablePrefix": True,
+            "name": name.strip() if name.strip() else generate_email_local_part(),
+            "enablePrefix": False,
         }
         if domain.strip():
             payload["domain"] = domain.strip()

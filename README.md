@@ -218,6 +218,54 @@ uv run python cf_mail_debug.py `
   --domain "你的收信域名.com"
 ```
 
+#### 方案 C：Outlook / Hotmail（OAuth 读信 + 加号别名）
+
+参考 [HSJ-BanFan/grok-register-web](https://github.com/HSJ-BanFan/grok-register-web) 的 Hotmail 别名方案：导入已授权的 Microsoft 消费级邮箱，用 Graph / Outlook REST 自动取验证码，并通过 `user+N@域名` 别名复用主邮箱。
+
+1. 准备账号文件（默认 `./output/outlook_accounts.txt`），每行：
+
+```text
+your@hotmail.com----password----client-id----refresh-token
+```
+
+2. `config.json`：
+
+```json
+{
+  "email_provider": "outlook",
+  "outlook_accounts_file": "./output/outlook_accounts.txt",
+  "outlook_state_file": "./output/outlook_accounts.state.json",
+  "outlook_max_aliases_per_account": 5,
+  "outlook_code_initial_delay_sec": 8,
+  "code_poll_timeout": 90,
+  "code_poll_interval": 3
+}
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `email_provider` | 设为 `outlook`（或 `hotmail`） |
+| `outlook_accounts_file` | 主邮箱导入文件 |
+| `outlook_state_file` | 别名用量 / 刷新后的 refresh_token（自动维护） |
+| `outlook_max_aliases_per_account` | 每主邮箱成功可用别名上限（`邮箱` / `邮箱+1@` …） |
+| `outlook_code_initial_delay_sec` | 提交注册后首次拉信前的等待，给 xAI 投递时间 |
+
+说明：
+
+- Token 会自动探测读信通道（按可用性）：
+  1. **IMAP XOAUTH2**（市面常见「O2 令牌 / 注册收件专用」：`IMAP.AccessAsUser.All`，不可网页登录）
+  2. **Microsoft Graph** / 旧版 **Outlook REST**（`Mail.Read` 类授权）
+- 无读信权限会直接报错并禁用该主邮箱，不会悄悄切到临时邮箱
+- 共享收件箱里常有历史 OpenAI 等邮件；取码只认 **xAI / Grok** 相关邮件，避免误取 6 位码
+- 别名状态存在 `outlook_state_file`；注册成功后标记 used；失败会释放容量便于重试
+- 多线程下同一主邮箱同一时间只会占用一个 processing 别名（按文件顺序分配）
+- 刷新后的 `refresh_token` 会写回 state，避免长期运行后原文件 token 过期
+- 卖家给的 O2 IMAP 号建议先把 `outlook_max_aliases_per_account` 设为 `1`（每个地址独立用一次）；确认 `+N` 别名可被 xAI 接受后再提高
+- 不需要小苹果等第三方取件站；本机直接 IMAP 刷新令牌并读信即可（HTTP 代理对 IMAP 不一定生效）
+
+GUI：邮箱服务商选 `outlook`，填写「Outlook 账号文件」与「每号别名数」。CLI 只需在 `config.json` 设好上述字段即可。
+
+
 ### 2. 注册数量 / 并发（强烈建议）
 
 ```json
@@ -330,6 +378,7 @@ uv run python cf_mail_debug.py `
 | `cpa_hotload_dir` | 空 | 热加载目录路径 |
 | `sub2api_export_enabled` | 按需 | 导出 sub2api 格式 |
 | `yyds_*` / `duckmail_api_key` | 按需 | 换邮箱供应商时使用 |
+| `outlook_*` | 按需 | `email_provider=outlook` 时的账号文件 / 别名容量 |
 
 ### 最小可跑示例（本地出号 + 本地 CPA）
 
@@ -569,6 +618,7 @@ mint 线程 (M)
 ├── grok_register/           # 核心包
 │   ├── app.py               # GUI + 注册主逻辑
 │   ├── cli.py               # 多线程注册 + 异步 mint
+│   ├── outlook_mail.py      # Outlook/Hotmail OAuth 读信 + 别名池
 │   ├── tab_pool.py
 │   ├── cpa_export.py
 │   ├── cpa_to_sub2api.py

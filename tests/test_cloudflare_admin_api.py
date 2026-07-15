@@ -51,6 +51,7 @@ class CloudflareAdminCreateTests(unittest.TestCase):
             "cloudflare_auth_mode": "x-admin-auth",
             "cloudflare_path_accounts": "/admin/new_address",
             "defaultDomains": "vitassk.com",
+            "email_local_part_mode": "gmail_suffix",
         })
         captured = {}
 
@@ -61,18 +62,39 @@ class CloudflareAdminCreateTests(unittest.TestCase):
 
         with patch.object(app, "generate_username", return_value="adminuser"), \
                 patch.object(app, "http_post", side_effect=fake_post):
-            address, jwt = app.cloudflare_create_temp_address("https://temp-mail.ikun.day")
+            address, jwt = app.cloudflare_create_temp_address("https://temp-mail.example.com")
 
         self.assertEqual(address, "adminuser@vitassk.com")
         self.assertEqual(jwt, "address-jwt")
-        self.assertEqual(captured["url"], "https://temp-mail.ikun.day/admin/new_address")
+        self.assertEqual(captured["url"], "https://temp-mail.example.com/admin/new_address")
         self.assertEqual(captured["json"], {
-            "name": "adminuser",
+            "name": "adminusergmail",
             "domain": "vitassk.com",
-            "enablePrefix": True,
+            "enablePrefix": False,
         })
         self.assertEqual(captured["headers"]["Content-Type"], "application/json")
         self.assertEqual(captured["headers"]["x-admin-auth"], "admin-secret")
+
+    def test_generate_email_local_part_gmail_suffix(self):
+        local = app.generate_email_local_part(random_len=10, mode="gmail_suffix")
+        self.assertTrue(local.endswith("gmail"))
+        self.assertEqual(len(local), 15)
+        self.assertRegex(local, r"^[a-z0-9]{10}gmail$")
+
+    def test_generate_email_local_part_gmail_prefix(self):
+        local = app.generate_email_local_part(random_len=10, mode="gmail_prefix")
+        self.assertTrue(local.startswith("gmail"))
+        self.assertEqual(len(local), 15)
+        self.assertRegex(local, r"^gmail[a-z0-9]{10}$")
+
+    def test_generate_email_local_part_random_picks_one_of_two(self):
+        app.config["email_local_part_mode"] = "random"
+        seen = set()
+        with patch.object(app, "generate_username", return_value="abcdefghij"):
+            for _ in range(40):
+                local = app.generate_email_local_part(random_len=10, mode="random")
+                seen.add(local)
+        self.assertEqual(seen, {"gmailabcdefghij", "abcdefghijgmail"})
 
     def test_app_keeps_anonymous_new_address_with_none_auth(self):
         app.config.update({
@@ -89,11 +111,11 @@ class CloudflareAdminCreateTests(unittest.TestCase):
             return DummyResponse({"address": "anon@vitassk.com", "jwt": "anon-jwt"})
 
         with patch.object(app, "http_post", side_effect=fake_post):
-            address, jwt = app.cloudflare_create_temp_address("https://temp-mail.ikun.day")
+            address, jwt = app.cloudflare_create_temp_address("https://temp-mail.example.com")
 
         self.assertEqual(address, "anon@vitassk.com")
         self.assertEqual(jwt, "anon-jwt")
-        self.assertEqual(captured["url"], "https://temp-mail.ikun.day/api/new_address")
+        self.assertEqual(captured["url"], "https://temp-mail.example.com/api/new_address")
         self.assertEqual(captured["json"], {"domain": "vitassk.com"})
         self.assertEqual(captured["headers"], {"Content-Type": "application/json"})
 
@@ -107,7 +129,7 @@ class CloudflareAdminCreateTests(unittest.TestCase):
 
         with patch.object(cf_mail_debug.requests, "post", side_effect=fake_post):
             address, jwt = cf_mail_debug.create_address(
-                "https://temp-mail.ikun.day",
+                "https://temp-mail.example.com",
                 auth_mode="x-admin-auth",
                 api_key="admin-secret",
                 create_path="/admin/new_address",
@@ -117,11 +139,11 @@ class CloudflareAdminCreateTests(unittest.TestCase):
 
         self.assertEqual(address, "debuguser@vitassk.com")
         self.assertEqual(jwt, "debug-jwt")
-        self.assertEqual(captured["url"], "https://temp-mail.ikun.day/admin/new_address")
+        self.assertEqual(captured["url"], "https://temp-mail.example.com/admin/new_address")
         self.assertEqual(captured["json"], {
             "name": "debuguser",
             "domain": "vitassk.com",
-            "enablePrefix": True,
+            "enablePrefix": False,
         })
         self.assertEqual(captured["headers"]["Content-Type"], "application/json")
         self.assertEqual(captured["headers"]["x-admin-auth"], "admin-secret")

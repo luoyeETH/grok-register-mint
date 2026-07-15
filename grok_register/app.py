@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python
+#!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """
 Grok 注册机 - TTK GUI 版本
@@ -21,6 +21,7 @@ import re
 import string
 import json
 import traceback
+from pathlib import Path
 
 os.environ.setdefault("TK_SILENCE_DEPRECATION", "1")
 
@@ -130,6 +131,14 @@ DEFAULT_CONFIG = {
     "yyds_preferred_domains": "",
     "yyds_blocked_domains": "",
     "yyds_domain_selection": "random",
+    # duckmail | yyds | cloudflare | outlook
+    "email_provider": "duckmail",
+    # Outlook/Hotmail: email----password----client_id----refresh_token
+    "outlook_accounts_file": "./output/outlook_accounts.txt",
+    "outlook_state_file": "./output/outlook_accounts.state.json",
+    "outlook_max_aliases_per_account": 5,
+    "outlook_code_initial_delay_sec": 8,
+    "email_local_part_mode": "random",
     "max_mail_retry": 3,
     "code_poll_timeout": 60,
     "code_poll_interval": 3,
@@ -374,7 +383,7 @@ def cloudflare_create_temp_address(api_base):
     is_admin_create = cloudflare_is_admin_create_path(path)
     if is_admin_create:
         # Random local-part only — do not hardcode provider-looking suffixes (e.g. gmail).
-        payload = {"name": generate_username(12), "enablePrefix": False}
+        payload = {"name": generate_email_local_part(), "enablePrefix": False}
         if domain:
             payload["domain"] = domain
         headers = cloudflare_build_headers(content_type=True)
@@ -1363,6 +1372,35 @@ def generate_username(length=10):
     return "".join(secrets.choice(chars) for _ in range(length))
 
 
+
+def resolve_email_local_part_mode(mode=None):
+    raw = str(mode if mode is not None else config.get("email_local_part_mode", "random") or "random").strip().lower()
+    if raw in ("gmail_prefix", "prefix", "gmail-prefix"):
+        return "gmail_prefix"
+    if raw in ("gmail_suffix", "suffix", "gmail-suffix"):
+        return "gmail_suffix"
+    return "random"
+
+
+def generate_email_local_part(random_len=10, mode=None):
+    """Build local-part for temp mail addresses.
+
+    Modes:
+      - gmail_prefix: gmail{random}
+      - gmail_suffix: {random}gmail
+      - random: pick one of the two styles
+    """
+    style = resolve_email_local_part_mode(mode)
+    token = generate_username(length=int(random_len or 10))
+    if style == "gmail_prefix":
+        return f"gmail{token}"
+    if style == "gmail_suffix":
+        return f"{token}gmail"
+    # random
+    if secrets.randbelow(2) == 0:
+        return f"gmail{token}"
+    return f"{token}gmail"
+
 def pick_domain(api_key=None):
     domains = get_domains(api_key=api_key)
     if not domains:
@@ -1377,14 +1415,167 @@ def pick_domain(api_key=None):
     raise Exception("DuckMail 鏃犲凡楠岃瘉鍩熷悕鍙敤")
 
 
+def get_outlook_accounts_file():
+    path = str(config.get("outlook_accounts_file", "") or "").strip()
+    if not path:
+        path = str(OUTPUT_DIR / "outlook_accounts.txt")
+    return str(Path(path).expanduser())
+
+def get_outlook_state_file():
+    path = str(config.get("outlook_state_file", "") or "").strip()
+    if not path:
+        accounts = get_outlook_accounts_file()
+        return accounts + ".state.json"
+    return str(Path(path).expanduser())
+
+def get_outlook_max_aliases():
+    return config_int("outlook_max_aliases_per_account", 5, minimum=1, maximum=50)
+
+def get_outlook_code_initial_delay():
+    return config_int("outlook_code_initial_delay_sec", 8, minimum=0, maximum=60)
+
+def get_outlook_pool(force_reload=False):
+    from grok_register import outlook_mail
+
+    return outlook_mail.get_pool(
+        get_outlook_accounts_file(),
+        get_outlook_state_file(),
+        max_aliases_per_account=get_outlook_max_aliases(),
+        proxies=get_proxies(),
+        force_reload=force_reload,
+    )
+
+def outlook_get_email_and_token(log_callback=None):
+    pool = get_outlook_pool()
+    claimed = pool.claim_alias()
+    email = claimed["alias_email"]
+    if log_callback:
+        stats = pool.stats()
+        log_callback(
+            f"[*] Outlook 分配别名: {email} "
+            f"(主邮箱 {claimed['main_email']}, 剩余容量≈{stats.get('ready_capacity')})"
+        )
+    return email, claimed["token"]
+
+def outlook_get_oai_code(
+    dev_token,
+    email,
+    timeout=180,
+    poll_interval=3,
+    log_callback=None,
+    cancel_callback=None,
+):
+    from grok_register import outlook_mail
+
+    pool = get_outlook_pool()
+    try:
+        return pool.poll_verification_code(
+            dev_token,
+            timeout=timeout,
+            poll_interval=poll_interval,
+            initial_delay=get_outlook_code_initial_delay(),
+            log_callback=log_callback,
+            cancel_callback=cancel_callback,
+        )
+    except outlook_mail.OutlookPermissionError as exc:
+        # Permanent mailbox permission issue — surface clearly.
+        if log_callback:
+            log_callback(f"[!] Outlook 邮箱无读取权限: {exc}")
+        try:
+            pool.mark_failed(email, reason=str(exc))
+        except Exception:
+            pass
+        raise Exception(str(exc)) from exc
+    except outlook_mail.OutlookMailError as exc:
+        try:
+            pool.mark_failed(email, reason=str(exc))
+        except Exception:
+            pass
+        raise Exception(str(exc)) from exc
+
+def is_outlook_provider() -> bool:
+    return get_email_provider() in ("outlook", "hotmail")
+
+def is_email_rate_limit_error(text: str) -> bool:
+    """xAI rate-limit / cooldown messages for a single mailbox."""
+    t = str(text or "")
+    lower = t.lower()
+    if "验证码过多" in t or "发送到此邮箱的验证码过多" in t:
+        return True
+    if "过多" in t and "验证码" in t:
+        return True
+    if "后重试" in t and ("验证码" in t or "minute" in lower or "分钟" in t):
+        return True
+    if "count, plural" in lower and "minute" in lower:
+        return True
+    if "too many" in lower and ("code" in lower or "verification" in lower):
+        return True
+    if "try again" in lower and "minute" in lower and ("code" in lower or "verification" in lower):
+        return True
+    if "rate limit" in lower and ("mail" in lower or "code" in lower or "email" in lower):
+        return True
+    return False
+
+def should_disable_outlook_email(reason: str) -> bool:
+    """Permanent / cooldown failures: disable mailbox so the pool skips it."""
+    t = str(reason or "")
+    lower = t.lower()
+    if is_email_rate_limit_error(t):
+        return True
+    if "邮箱域名被拒绝" in t or "email domain" in lower and "not allowed" in lower:
+        return True
+    if "无读取权限" in t or "permission" in lower and "mail" in lower:
+        return True
+    if "refresh token has been revoked" in lower or "invalid_grant" in lower:
+        return True
+    # Code was delivered but UI submit failed — mailbox already burned a code; skip for now.
+    if "验证码已获取，但自动填写/提交失败" in t:
+        return True
+    return False
+
+def handle_outlook_mail_failure(email: str, reason: str = "", log_callback=None) -> str:
+    """Release or disable an Outlook claim after a mail-stage failure.
+
+    Returns action taken: ``disabled`` / ``released`` / ``skipped``.
+    """
+    if not email or not is_outlook_provider():
+        return "skipped"
+    reason = str(reason or "")[:300]
+    try:
+        pool = get_outlook_pool()
+    except Exception:
+        return "skipped"
+
+    if should_disable_outlook_email(reason):
+        try:
+            pool.disable_account(email, reason=reason)
+        except Exception:
+            try:
+                pool.mark_failed(email, reason=reason)
+            except Exception:
+                pass
+        if log_callback:
+            log_callback(f"[!] Outlook 邮箱已自动禁用（跳过后续分配）: {email} | {reason[:120]}")
+        return "disabled"
+
+    try:
+        pool.mark_failed(email, reason=reason)
+    except Exception:
+        pass
+    if log_callback:
+        log_callback(f"[*] Outlook 别名已释放可重试: {email}")
+    return "released"
+
 def get_email_provider():
-    return config.get("email_provider", "duckmail")
+    return str(config.get("email_provider", "duckmail") or "duckmail").strip().lower()
 
 
 def get_email_and_token(api_key=None):
     provider = get_email_provider()
     if provider == "yyds":
         return yyds_get_email_and_token(api_key=api_key, jwt=get_yyds_jwt())
+    if provider in ("outlook", "hotmail"):
+        return outlook_get_email_and_token()
     if provider == "cloudflare":
         api_base = get_cloudflare_api_base()
         if not api_base:
@@ -1403,7 +1594,7 @@ def get_email_and_token(api_key=None):
             domain = target.get("domain")
             if not domain:
                 raise Exception("Cloudflare 域名数据格式错误，缺少 domain 字段")
-            username = generate_username(10)
+            username = generate_email_local_part()
             address = f"{username}@{domain}"
             password = secrets.token_urlsafe(12)
             cloudflare_create_account(
@@ -1415,13 +1606,13 @@ def get_email_and_token(api_key=None):
             return address, token
     key = api_key or get_duckmail_api_key()
     domain = pick_domain(api_key=key)
-    username = generate_username(10)
+    username = generate_email_local_part()
     address = f"{username}@{domain}"
     password = secrets.token_urlsafe(12)
     create_account(address, password, api_key=key, expires_in=0)
     token = get_token(address, password)
     if not token:
-        raise Exception("鑾峰彇 DuckMail token 澶辫触")
+        raise Exception("获取 DuckMail token 失败")
     return address, token
 
 
@@ -1435,6 +1626,21 @@ def get_oai_code(
     resend_callback=None,
 ):
     provider = get_email_provider()
+    # Token payload may itself identify outlook even if provider config drifted.
+    try:
+        from grok_register import outlook_mail
+
+        if provider in ("outlook", "hotmail") or outlook_mail.is_outlook_token(dev_token):
+            return outlook_get_oai_code(
+                dev_token,
+                email,
+                timeout=timeout,
+                poll_interval=poll_interval,
+                log_callback=log_callback,
+                cancel_callback=cancel_callback,
+            )
+    except ImportError:
+        pass
     if provider == "yyds":
         return yyds_get_oai_code(
             dev_token,
@@ -3365,10 +3571,20 @@ def _get_page():
 
 
 def mark_used(email, password=""):
+    if get_email_provider() in ("outlook", "hotmail") and email:
+        try:
+            get_outlook_pool().mark_used(email)
+        except Exception:
+            pass
     return None
 
 
 def mark_error(email="", reason=""):
+    if get_email_provider() in ("outlook", "hotmail") and email:
+        try:
+            get_outlook_pool().mark_failed(email, reason=reason or "")
+        except Exception:
+            pass
     return None
 
 
@@ -3887,7 +4103,7 @@ return 'enter';
         )
         if clicked:
             sleep_with_cancel(1.0, cancel_callback)
-            rejection = page.run_js(
+            page_error = page.run_js(
                 r"""
 const text = String(document.body?.innerText || document.body?.textContent || '');
 const compact = text.replace(/\s+/g, ' ');
@@ -3895,20 +4111,40 @@ const lower = compact.toLowerCase();
 if (
   (compact.includes('已被拒绝') && (compact.includes('邮箱域名') || compact.includes('域名'))) ||
   (lower.includes('rejected') && (lower.includes('email') || lower.includes('domain'))) ||
-  lower.includes('email domain') && lower.includes('not allowed')
+  (lower.includes('email domain') && lower.includes('not allowed'))
 ) {
-  return compact.slice(0, 500);
+  return 'domain:' + compact.slice(0, 500);
+}
+if (
+  compact.includes('验证码过多') ||
+  compact.includes('发送到此邮箱的验证码过多') ||
+  (compact.includes('验证码') && compact.includes('后重试')) ||
+  (lower.includes('too many') && (lower.includes('code') || lower.includes('verification'))) ||
+  (lower.includes('try again') && (lower.includes('minute') || lower.includes('later')) && lower.includes('code')) ||
+  lower.includes('count, plural')
+) {
+  return 'ratelimit:' + compact.slice(0, 500);
 }
 return '';
                 """
             )
-            if rejection:
-                domain = email_domain(email)
-                if domain:
-                    _yyds_runtime_blocked_domains.add(domain)
-                if log_callback:
-                    log_callback(f"[!] 邮箱域名被目标站拒绝，已临时跳过该域名: {domain or email}")
-                raise EmailDomainRejected(f"邮箱域名被拒绝: {domain or email}; {rejection}")
+            if page_error:
+                detail = str(page_error)
+                if detail.startswith("domain:"):
+                    body = detail[7:]
+                    domain = email_domain(email)
+                    if domain:
+                        _yyds_runtime_blocked_domains.add(domain)
+                    if log_callback:
+                        log_callback(f"[!] 邮箱域名被目标站拒绝，已临时跳过该域名: {domain or email}")
+                    handle_outlook_mail_failure(email, f"邮箱域名被拒绝: {body}", log_callback)
+                    raise EmailDomainRejected(f"邮箱域名被拒绝: {domain or email}; {body}")
+                if detail.startswith("ratelimit:") or is_email_rate_limit_error(detail):
+                    body = detail.split(":", 1)[1] if ":" in detail else detail
+                    if log_callback:
+                        log_callback(f"[!] 邮箱验证码发送限流: {email}")
+                    handle_outlook_mail_failure(email, f"验证码过多/限流: {body}", log_callback)
+                    raise Exception(f"邮箱验证码发送过多（已禁用该邮箱）: {email}; {body[:200]}")
             if log_callback:
                 detail = f" ({clicked})" if isinstance(clicked, str) else ""
                 log_callback(f"[*] 已填写邮箱并提交: {email}{detail}")
@@ -4067,11 +4303,14 @@ const btn = buttons.find((node) => {
     const t = (node.innerText || node.textContent || '').replace(/\\s+/g, '').toLowerCase();
     return (
         t.includes('确认邮箱') ||
+        t.includes('验证') ||
         t.includes('继续') ||
         t.includes('下一步') ||
         t.includes('confirm') ||
+        t.includes('verify') ||
         t.includes('continue') ||
-        t.includes('next')
+        t.includes('next') ||
+        t.includes('submit')
     );
 });
 
@@ -4083,13 +4322,50 @@ return 'clicked';
         )
 
         if clicked == "clicked" or clicked == "no-button":
+            # After submit, surface xAI rate-limit / invalid-code errors quickly.
+            sleep_with_cancel(1.2, cancel_callback)
+            post_err = page.run_js(
+                r"""
+const text = String(document.body?.innerText || document.body?.textContent || '');
+const compact = text.replace(/\s+/g, ' ');
+const lower = compact.toLowerCase();
+if (
+  compact.includes('验证码过多') ||
+  compact.includes('发送到此邮箱的验证码过多') ||
+  (compact.includes('验证码') && compact.includes('后重试')) ||
+  (lower.includes('too many') && (lower.includes('code') || lower.includes('verification'))) ||
+  lower.includes('count, plural')
+) {
+  return 'ratelimit:' + compact.slice(0, 400);
+}
+if (
+  compact.includes('验证码无效') ||
+  compact.includes('验证码错误') ||
+  lower.includes('invalid code') ||
+  lower.includes('incorrect code') ||
+  lower.includes('code is invalid')
+) {
+  return 'badcode:' + compact.slice(0, 400);
+}
+return '';
+                """
+            )
+            if isinstance(post_err, str) and post_err.startswith("ratelimit:"):
+                body = post_err[10:]
+                handle_outlook_mail_failure(email, f"验证码过多/限流: {body}", log_callback)
+                raise Exception(f"邮箱验证码发送过多（已禁用该邮箱）: {email}; {body[:200]}")
+            if isinstance(post_err, str) and post_err.startswith("badcode:"):
+                body = post_err[8:]
+                handle_outlook_mail_failure(email, f"验证码无效: {body}", log_callback)
+                raise Exception(f"验证码无效: {email}; {body[:200]}")
             if log_callback:
                 log_callback(f"[*] 已填写验证码并提交: {code}")
-            sleep_with_cancel(1.5, cancel_callback)
+            sleep_with_cancel(0.5, cancel_callback)
             return code
 
         sleep_with_cancel(0.5, cancel_callback)
 
+    handle_outlook_mail_failure(email, "验证码已获取，但自动填写/提交失败", log_callback)
     raise Exception("验证码已获取，但自动填写/提交失败")
 
 
@@ -4678,7 +4954,7 @@ class GrokRegisterGUI:
 
         add_label(0, 0, "邮箱服务商:")
         self.email_provider_var = tk.StringVar(value=config.get("email_provider", "duckmail"))
-        self.email_provider_combo = tk_option_menu(config_frame, self.email_provider_var, ["duckmail", "yyds", "cloudflare"], width=12)
+        self.email_provider_combo = tk_option_menu(config_frame, self.email_provider_var, ["duckmail", "yyds", "cloudflare", "outlook"], width=12)
         add_field(self.email_provider_combo, 0, 1, sticky=tk.W)
 
         add_label(0, 2, "注册数量:")
@@ -4745,6 +5021,34 @@ class GrokRegisterGUI:
         self.cloudflare_paths_entry = tk_entry(config_frame, textvariable=self.cloudflare_paths_var, width=34)
         add_field(self.cloudflare_paths_entry, 4, 3)
 
+        add_label(5, 0, "Outlook 账号文件:")
+        self.outlook_accounts_file_var = tk.StringVar(
+            value=str(config.get("outlook_accounts_file", "./output/outlook_accounts.txt"))
+        )
+        self.outlook_accounts_file_entry = tk_entry(
+            config_frame, textvariable=self.outlook_accounts_file_var, width=34
+        )
+        add_field(self.outlook_accounts_file_entry, 5, 1)
+
+        add_label(5, 2, "每号别名数:")
+        self.outlook_max_aliases_var = tk.StringVar(
+            value=str(config.get("outlook_max_aliases_per_account", 5))
+        )
+        self.outlook_max_aliases_spin = tk.Spinbox(
+            config_frame,
+            from_=1,
+            to=50,
+            width=6,
+            textvariable=self.outlook_max_aliases_var,
+            bg=UI_ENTRY_BG,
+            fg=UI_FG,
+            insertbackground=UI_FG,
+            buttonbackground=UI_BUTTON_BG,
+            relief=tk.SOLID,
+        )
+        add_field(self.outlook_max_aliases_spin, 5, 3, sticky=tk.W)
+
+        
         add_label(5, 0, "grok2api 本地入池:")
         self.grok2api_local_auto_var = tk.BooleanVar(value=bool(config.get("grok2api_auto_add_local", True)))
         self.grok2api_local_auto_check = tk_checkbutton(config_frame, variable=self.grok2api_local_auto_var)
@@ -4860,6 +5164,14 @@ class GrokRegisterGUI:
         config["cloudflare_api_base"] = self.cloudflare_api_base_var.get().strip()
         config["cloudflare_api_key"] = self.cloudflare_api_key_var.get().strip()
         config["cloudflare_auth_mode"] = self.cloudflare_auth_mode_var.get().strip() or "none"
+
+        config["outlook_accounts_file"] = self.outlook_accounts_file_var.get().strip() or "./output/outlook_accounts.txt"
+        try:
+            config["outlook_max_aliases_per_account"] = max(
+                1, min(50, int(self.outlook_max_aliases_var.get() or 5))
+            )
+        except Exception:
+            config["outlook_max_aliases_per_account"] = 5
         config["grok2api_auto_add_local"] = bool(self.grok2api_local_auto_var.get())
         config["grok2api_local_token_file"] = self.grok2api_local_file_var.get().strip()
         config["grok2api_pool_name"] = self.grok2api_pool_name_var.get().strip() or "ssoBasic"
@@ -4876,6 +5188,25 @@ class GrokRegisterGUI:
         if config["email_provider"] == "cloudflare" and not config["cloudflare_api_base"]:
             self.log("[!] Cloudflare 模式需要先填写 Cloudflare API Base")
             return
+        if config["email_provider"] in ("outlook", "hotmail"):
+            accounts_path = Path(config.get("outlook_accounts_file") or "./output/outlook_accounts.txt").expanduser()
+            if not accounts_path.is_file():
+                self.log(f"[!] Outlook 模式需要账号文件: {accounts_path}")
+                self.log("[!] 每行格式: email----password----client_id----refresh_token")
+                return
+            try:
+                pool = get_outlook_pool(force_reload=True)
+                stats = pool.stats()
+                self.log(
+                    f"[*] Outlook 池: 账号={stats['accounts']} "
+                    f"已禁用={stats['disabled']} 剩余别名容量≈{stats['ready_capacity']}"
+                )
+                if stats["ready_capacity"] <= 0:
+                    self.log("[!] Outlook 别名容量为 0，请增加账号或提高每号别名数 / 重置 state")
+                    return
+            except Exception as exc:
+                self.log(f"[!] Outlook 账号池加载失败: {exc}")
+                return
         try:
             count = int(self.count_var.get())
         except Exception:
@@ -4976,7 +5307,17 @@ class GrokRegisterGUI:
                             break
                         except Exception as mail_exc:
                             msg = str(mail_exc)
-                            if ("未收到验证码" in msg or "验证码" in msg or "域名被拒绝" in msg) and mail_try < max_mail_retry:
+                            if email:
+                                handle_outlook_mail_failure(email, msg, log_callback=self.log)
+                            retryable = (
+                                "未收到验证码" in msg
+                                or "验证码" in msg
+                                or "域名被拒绝" in msg
+                                or "限流" in msg
+                                or "已禁用该邮箱" in msg
+                                or "自动填写/提交失败" in msg
+                            )
+                            if retryable and mail_try < max_mail_retry:
                                 self.log(f"[!] 本邮箱未取到验证码，自动更换新邮箱重试: {msg}")
                                 restart_browser(log_callback=self.log)
                                 sleep_with_cancel(1, self.should_stop)
